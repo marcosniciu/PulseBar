@@ -20,6 +20,9 @@
 #include <bcrypt.h>
 #include <sddl.h>
 #include <uiautomationclient.h>
+#ifdef small
+#undef small  /* rpcndr.h (MSVC) defines small as char */
+#endif
 
 static HMODULE sysdll(const wchar_t *name)
 {
@@ -657,7 +660,7 @@ static void pio_init(void)
     if (g_pio != INVALID_HANDLE_VALUE) { CloseHandle(g_pio); g_pio = INVALID_HANDLE_VALUE; }
     unsigned b;
 #ifdef _MSC_VER
-    int r[4]; __cpuid(r, 0); b = (unsigned)r[1];
+    int cpu[4]; __cpuid(cpu, 0); b = (unsigned)cpu[1];
 #else
     unsigned a, c, d;
     if (!__get_cpuid(0, &a, &b, &c, &d)) b = 0;
@@ -1607,7 +1610,10 @@ static int scan_one(HWND tb, int primary, LONG *outTray, LONG *outApps, LONG *ou
         IUIAutomationElement_get_CachedIsOffscreen(e, &off);
         int w = r.right - r.left;
         if (!off && w > 0 && r.bottom > r.top && w < tbw / 3 && r.top < tr.bottom && r.bottom > tr.top &&
-            !(cls && !lstrcmpW(cls, L"TraySenseBar"))) {
+            !(cls && (!lstrcmpW(cls, L"TraySenseBar") ||
+                      /* BatteryHub moves itself left of other taskbar widgets. Reacting to it as well makes the
+                         two leapfrog each other until this bar is squeezed against the app buttons. */
+                      !lstrcmpW(cls, L"BatteryHub.Taskbar.Strip")))) {
             rc[n] = r;
             app[n] = starts(cls, L"Taskbar.") || starts(cls, L"StartButton") || starts(cls, L"SearchBox");
             n++;
@@ -1878,9 +1884,10 @@ static void bar_fonts(HDC dc)
     if (bar->font) DeleteObject(bar->font);
     if (bar->small) DeleteObject(bar->small);
     if (bar->ico) DeleteObject(bar->ico);
-    int tp = SC(14) * SS, sp = SC(12) * SS, ip = SC(16) * SS;
+    int tp = SC(13) * SS, sp = SC(12) * SS, ip = SC(16) * SS;
+    /* Same text as BatteryHub's strip: Segoe UI Variable Text 13 px regular (Segoe UI 12 px where it is missing). */
     bar->font = mkfont(dc, L"Segoe UI Variable Text", tp, FW_NORMAL);
-    if (!bar->font) bar->font = mkfont(dc, L"Segoe UI", tp, FW_NORMAL);
+    if (!bar->font) bar->font = mkfont(dc, L"Segoe UI", SC(12) * SS, FW_NORMAL);
     if (!bar->font) bar->font = CreateFontW(-tp, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Tahoma");
     bar->small = mkfont(dc, L"Segoe UI Variable Text", sp, FW_NORMAL);
     if (!bar->small) bar->small = mkfont(dc, L"Segoe UI", sp, FW_NORMAL);
@@ -2010,10 +2017,62 @@ static void find_groups(SEG *sg, int n)
     }
 }
 
+/* Draws the text segments again at screen size with ClearType, the way BatteryHub draws its strip, and
+   replaces the 4x supersampled text (which comes out heavier than the shell's own text). The coverage is
+   the darkness of black text on white (or the lightness of white text on black), like BatteryHub's mask. */
+static HFONT font_1x(HFONT big)
+{
+    LOGFONTW lf;
+    if (!big || !GetObjectW(big, sizeof lf, &lf)) return NULL;
+    lf.lfHeight /= SS;
+    lf.lfQuality = CLEARTYPE_QUALITY;
+    return CreateFontIndirectW(&lf);
+}
+
+static void text_1x(const SEG *sg, int n, const BYTE *segmap, DWORD *px, int W, int H)
+{
+    BITMAPINFO bi; ZeroMemory(&bi, sizeof bi);
+    bi.bmiHeader.biSize = sizeof bi.bmiHeader;
+    bi.bmiHeader.biWidth = W; bi.bmiHeader.biHeight = -H;
+    bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
+    DWORD *tp;
+    HDC dc = CreateCompatibleDC(NULL);
+    HBITMAP bm = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, (void **)&tp, NULL, 0);
+    HFONT fn = font_1x(bar->font), fs = font_1x(bar->small);
+    if (bm && fn && fs) {
+        HGDIOBJ ob = SelectObject(dc, bm), of = SelectObject(dc, fn);
+        for (int i = 0; i < W * H; i++) tp[i] = g_light ? 0xFFFFFF : 0;
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, g_light ? RGB(0, 0, 0) : RGB(255, 255, 255));
+        for (int i = 0; i < n; i++) {
+            if (sg[i].glyph) continue;
+            SelectObject(dc, sg[i].f ? fs : fn);
+            TextOutW(dc, (sg[i].x + SS / 2) / SS, (sg[i].y + SS / 2) / SS, sg[i].t, lstrlenW(sg[i].t));
+        }
+        GdiFlush();
+        for (int y = 0; y < H; y++)
+            for (int x = 0; x < W; x++) {
+                int k = segmap[y * W + x];
+                if (!k || sg[k - 1].glyph) continue;
+                DWORD v = tp[y * W + x], c3 = ((v & 0xFF) + ((v >> 8) & 0xFF) + ((v >> 16) & 0xFF)) / 3;
+                DWORD a = (g_light ? 255 - c3 : c3) * sg[k - 1].al / 255;
+                COLORREF c = sg[k - 1].c;
+                px[y * W + x] = a ? (a << 24) | ((GetRValue(c) * a / 255) << 16) | ((GetGValue(c) * a / 255) << 8) | (GetBValue(c) * a / 255)
+                                  : 0x01000000;
+            }
+        SelectObject(dc, of);
+        SelectObject(dc, ob);
+    }
+    if (fn) DeleteObject(fn);
+    if (fs) DeleteObject(fs);
+    if (bm) DeleteObject(bm);
+    DeleteDC(dc);
+}
+
 static void bar_draw(int force)
 {
     static BYTE gc[64 * 64], lut[256];
-    if (!lut[255]) for (int i = 0; i < 256; i++) lut[i] = (BYTE)(255.0 * pow(i / 255.0, 0.8) + 0.5);
+    if (!lut[255]) for (int i = 0; i < 256; i++) lut[i] = (BYTE)i; /* linear, like the shell glyphs next to it (was a 0.8 gamma, which thickened every icon) */
     if (!bar->wnd) return;
     RECT tr = { 0, 0, 0, 40 };
     if (bar->tb) GetWindowRect(bar->tb, &tr);
@@ -2179,6 +2238,7 @@ static void bar_draw(int force)
                               : 0x01000000;
         }
     SelectObject(mdc, bmp);
+    text_1x(sg, n, segmap, px, W, H);
     HeapFree(GetProcessHeap(), 0, segmap);
 
     int gs = SC(16);
